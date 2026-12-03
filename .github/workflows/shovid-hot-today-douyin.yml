@@ -14,7 +14,7 @@ permissions:
 
 jobs:
   collect:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     # Five sites in one Chromium session: ~1 min of setup plus up to ~40s each,
     # with headroom for a site that stalls before its own timeout fires.
     timeout-minutes: 15
