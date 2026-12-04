@@ -36,11 +36,11 @@ async function pageState(page) {
   }).catch(() => "PAGE_UNAVAILABLE");
 }
 
-async function visit(page, url, selector) {
+async function visit(page, url, selector, waitUntil = "domcontentloaded") {
   let response;
   for (let attempt = 1; attempt <= 2; attempt++) {
     try {
-      response = await page.goto(url, { waitUntil: "domcontentloaded", timeout: 30000 });
+      response = await page.goto(url, { waitUntil, timeout: 30000 });
       break;
     } catch (error) {
       // Retry only a transient navigation timeout, never an HTTP denial or challenge.
@@ -74,8 +74,13 @@ async function send(payload) {
 }
 
 async function collectDouyin(page) {
-  await visit(page, "https://www.douyin.com/");
+  // The public hot-list API can answer while third-party page resources still
+  // delay DOMContentLoaded. Require a committed HTTP response, then recheck
+  // the settled page before fetching; do not turn that event delay into failure.
+  await visit(page, "https://www.douyin.com/", undefined, "commit");
   await page.waitForTimeout(2500);
+  const state = await pageState(page);
+  if (state !== "PUBLIC_PAGE") throw new Error(state);
   const response = await page.evaluate(async () => {
     try {
       const result = await fetch(
@@ -103,7 +108,7 @@ async function collectDouyin(page) {
   });
   if (trends.length) return trends;
 
-  await page.goto("https://www.douyin.com/discover", { waitUntil: "domcontentloaded", timeout: 30000 });
+  await visit(page, "https://www.douyin.com/discover");
   await page.waitForTimeout(2000);
   const fallback = await page.evaluate(() => {
     const selectors = [
