@@ -10,11 +10,50 @@ const LIMIT = 30;
 
 function compactError(error) {
   const value = error instanceof Error ? error.message : String(error);
-  return value.split(":", 1)[0].slice(0, 100) || "COLLECTOR_FAILED";
+  const code = value.split(":", 1)[0];
+  if (/^[A-Z][A-Z0-9_]{0,99}$/.test(code)) return code;
+  return /timeout/i.test(value) ? "COLLECTOR_TIMEOUT" : "COLLECTOR_FAILED";
 }
 
 function clean(value) {
   return String(value ?? "").replace(/\s+/g, " ").trim();
+}
+
+function safeUrl(value) {
+  try {
+    const url = new URL(value);
+    const paths = ["/", "/hot", "/signin", "/login", "/discover", "/rank/readindex/", "/statuses/hot/listV2.json", "/v4/statuses/public_timeline_by_category.json", "/aweme/v1/web/hot/search/list/"];
+    return url.origin + (paths.includes(url.pathname) ? url.pathname : "/[redacted]");
+  } catch { return "INVALID_URL"; }
+}
+
+async function pageState(page) {
+  if (/\/(signin|login)(?:\/|$)/i.test(new URL(page.url()).pathname)) return "LOGIN_REQUIRED";
+  return page.evaluate(() => {
+    const title = document.title.toLowerCase();
+    if (document.querySelector("#challenge-running, #challenge-form, .cf-challenge") || title.includes("just a moment") || title.includes("attention required")) return "CHALLENGE_REQUIRED";
+    return "PUBLIC_PAGE";
+  }).catch(() => "PAGE_UNAVAILABLE");
+}
+
+async function visit(page, url, selector) {
+  let response;
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    try {
+      response = await page.goto(url, { waitUntil: "domcontentloaded", timeout: 30000 });
+      break;
+    } catch (error) {
+      // Retry only a transient navigation timeout, never an HTTP denial or challenge.
+      if (attempt === 2 || compactError(error) !== "COLLECTOR_TIMEOUT") throw error;
+      console.log(JSON.stringify({ step: "navigation-retry", url: safeUrl(page.url()), errorCode: "COLLECTOR_TIMEOUT", attempt }));
+      await page.waitForTimeout(1500);
+    }
+  }
+  console.log(JSON.stringify({ step: "navigation", url: safeUrl(page.url()), status: response?.status() ?? null }));
+  if (selector) await page.locator(selector).first().waitFor({ state: "attached", timeout: 10000 }).catch(() => {});
+  const state = await pageState(page);
+  if (state !== "PUBLIC_PAGE") throw new Error(state);
+  if (response && !response.ok()) throw new Error("COLLECTOR_HTTP_" + response.status());
 }
 
 async function send(payload) {
@@ -35,13 +74,13 @@ async function send(payload) {
 }
 
 async function collectDouyin(page) {
-  await page.goto("https://www.douyin.com/", { waitUntil: "domcontentloaded", timeout: 30000 });
+  await visit(page, "https://www.douyin.com/");
   await page.waitForTimeout(2500);
   const response = await page.evaluate(async () => {
     try {
       const result = await fetch(
         "https://www.douyin.com/aweme/v1/web/hot/search/list/?device_platform=webapp&aid=6383&channel=channel_pc_web&detail_list=1&source=6&is_lite=0&web_search_code=",
-        { credentials: "include" },
+        { credentials: "include", signal: AbortSignal.timeout(15000) },
       );
       return result.ok ? result.json() : null;
     } catch {
@@ -98,91 +137,69 @@ async function collectDouyin(page) {
   }));
 }
 
-async function collectZhihu(page) {
-  await page.goto("https://www.zhihu.com/hot", { waitUntil: "domcontentloaded", timeout: 30000 });
-  await page.waitForTimeout(2000);
-  const items = await page.evaluate(() => {
-    const fromJson = () => {
-      const node = document.querySelector("#js-initialData");
-      if (!node || !node.textContent) return [];
-      try {
-        const data = JSON.parse(node.textContent);
-        const list = data?.initialState?.topstory?.hotList?.data ?? data?.initialState?.hotList?.data;
-        if (!Array.isArray(list)) return [];
-        return list.map((item, index) => ({
-          id: String(item?.target?.id ?? item?.cardId ?? ""),
-          title: item?.target?.titleArea?.text ?? item?.target?.title ?? "",
-          href: item?.target?.link?.url ?? "",
-          score: item?.target?.metricsArea?.text ?? item?.detail_text ?? "",
-          rank: index + 1,
-        }));
-      } catch {
-        return [];
-      }
-    };
-    const fromDom = () =>
-      Array.from(document.querySelectorAll(".HotItem")).map((node, index) => {
-        const anchor = node.querySelector("a.HotItem-title, .HotItem-content a, h2 a");
-        return {
-          id: anchor?.getAttribute("href") ?? "",
-          title: node.querySelector(".HotItem-title")?.textContent ?? anchor?.textContent ?? "",
-          href: anchor?.getAttribute("href") ?? "",
-          score: node.querySelector(".HotItem-metrics")?.textContent ?? "",
-          rank: index + 1,
-        };
-      });
-    const json = fromJson();
-    return json.length ? json : fromDom();
-  });
-  return items.slice(0, LIMIT).flatMap((item) => {
-    const title = clean(item.title);
-    if (!title) return [];
-    const href = clean(item.href);
-    const url = href ? new URL(href, "https://www.zhihu.com/").toString() : "https://www.zhihu.com/hot";
-    const score = Number(clean(item.score).replace(/[^0-9.]/g, ""));
-    return [{
-      externalId: clean(item.id) || href || title,
-      title,
-      url,
-      rank: item.rank,
-      hotScore: Number.isFinite(score) && score > 0 ? score : null,
-      language: "zh",
-    }];
-  });
-}
-
 async function collectXueqiu(page) {
   // The JSON endpoints only answer once the site has handed out its session
   // cookies, so land on the homepage first and query from inside the page.
-  await page.goto("https://xueqiu.com/", { waitUntil: "domcontentloaded", timeout: 30000 });
+  await visit(page, "https://xueqiu.com/");
   await page.waitForTimeout(1500);
   const payload = await page.evaluate(async () => {
     const endpoints = [
-      "https://xueqiu.com/statuses/hot/listV2.json?size=30&page=1",
-      "https://xueqiu.com/v4/statuses/public_timeline_by_category.json?since_id=-1&max_id=-1&count=50&category=-1",
+      "/statuses/hot/listV2.json?size=30&page=1",
+      "/v4/statuses/public_timeline_by_category.json?since_id=-1&max_id=-1&count=50&category=-1",
     ];
+    const attempts = [];
     for (const endpoint of endpoints) {
       try {
-        const result = await fetch(endpoint, { credentials: "include" });
+        const result = await fetch(endpoint, { credentials: "include", signal: AbortSignal.timeout(15000) });
+        attempts.push({ path: endpoint.split("?")[0], status: result.status, contentType: (result.headers.get("content-type") ?? "").split(";")[0] });
         if (!result.ok) continue;
         const json = await result.json();
         const list = json?.items ?? json?.list ?? json?.statuses;
-        if (Array.isArray(list) && list.length) return list;
+        if (Array.isArray(list) && list.length) {
+          // listV2 wraps posts in original_status. Empty titles are common:
+          // use plain description text without leaking HTML into the catalog.
+          const plain = (value) => {
+            const fragment = document.createElement("template");
+            fragment.innerHTML = String(value ?? "");
+            fragment.content.querySelectorAll("script, style").forEach((node) => node.remove());
+            return (fragment.content.textContent ?? "").replace(/\s+/g, " ").trim();
+          };
+          const items = list.map((entry) => {
+            const item = entry?.original_status ?? entry;
+            return {
+              id: item?.id ?? item?.topic?.id,
+              userId: item?.user_id ?? item?.user?.id,
+              title: (plain(item?.topic?.title) || plain(item?.title) || plain(item?.description) || plain(item?.text)).slice(0, 500),
+              href: item?.target || item?.topic?.url || "",
+              score: item?.topic?.discussionNum ?? item?.reply_count ?? item?.like_count,
+            };
+          });
+          return { items, attempts };
+        }
       } catch {
-        // try the next endpoint
+        attempts.push({ path: endpoint.split("?")[0], error: "FETCH_OR_JSON_FAILED" });
       }
     }
-    return [];
+    return { items: [], attempts };
   });
-  return payload.slice(0, LIMIT).flatMap((item, index) => {
-    const title = clean(item?.topic?.title ?? item?.title ?? item?.text ?? item?.description);
-    if (!title) return [];
-    const href = clean(item?.topic?.url ?? item?.target ?? item?.topic?.code);
-    const score = Number(item?.topic?.discussionNum ?? item?.reply_count ?? item?.like_count);
+  console.log(JSON.stringify({ step: "xueqiu-api", attempts: payload.attempts, items: payload.items.length }));
+  return payload.items.slice(0, LIMIT).flatMap((item, index) => {
+    const title = clean(item.title);
+    const id = clean(item.id);
+    const href = clean(item.href) || (item.userId && id ? "/" + item.userId + "/" + id : "");
+    if (!title || !id || !href) return [];
+    let url;
+    try {
+      url = new URL(href, "https://xueqiu.com/");
+      if (url.protocol !== "https:" || !["xueqiu.com", "www.xueqiu.com"].includes(url.hostname) || url.pathname === "/") return [];
+      url.username = "";
+      url.password = "";
+    } catch { return []; }
+    const score = Number(item.score);
     return [{
-      externalId: String(item?.id ?? item?.topic?.id ?? item?.topic?.code ?? title),
+      externalId: id,
       title,
-      url: href ? new URL(href, "https://xueqiu.com/").toString() : "https://xueqiu.com/",
+      url: url.toString(),
       rank: index + 1,
       hotScore: Number.isFinite(score) ? score : null,
       language: "zh",
@@ -191,8 +208,7 @@ async function collectXueqiu(page) {
 }
 
 async function collectQidian(page) {
-  await page.goto("https://www.qidian.com/rank/readindex/", { waitUntil: "domcontentloaded", timeout: 30000 });
-  await page.waitForTimeout(1500);
+  await visit(page, "https://www.qidian.com/rank/readindex/", "#book-img-text ul > li, .book-img-text ul > li");
   const items = await page.evaluate(() =>
     Array.from(document.querySelectorAll("#book-img-text ul > li, .book-img-text ul > li")).map((node, index) => {
       const anchor = node.querySelector("h2 > a, h4 > a");
@@ -219,44 +235,12 @@ async function collectQidian(page) {
   });
 }
 
-async function collectLinuxdo(page) {
-  await page.goto("https://linux.do/top?period=daily", { waitUntil: "domcontentloaded", timeout: 30000 });
-  await page.waitForTimeout(2500);
-  const items = await page.evaluate(() =>
-    Array.from(document.querySelectorAll("tr.topic-list-item")).map((node, index) => {
-      const anchor = node.querySelector("a.title, a.raw-topic-link");
-      return {
-        id: node.getAttribute("data-topic-id") ?? "",
-        title: anchor?.textContent ?? "",
-        href: anchor?.getAttribute("href") ?? "",
-        score: node.querySelector(".num.views .number, .views .number")?.textContent ?? "",
-        rank: index + 1,
-      };
-    }),
-  );
-  return items.slice(0, LIMIT).flatMap((item) => {
-    const title = clean(item.title);
-    const href = clean(item.href);
-    if (!title || !href) return [];
-    const score = Number(clean(item.score).replace(/[^0-9.]/g, ""));
-    return [{
-      externalId: clean(item.id) || href,
-      title,
-      url: new URL(href, "https://linux.do/").toString(),
-      rank: item.rank,
-      hotScore: Number.isFinite(score) && score > 0 ? score : null,
-      language: "zh",
-    }];
-  });
-}
-
+const ENABLED_SOURCE_KEYS = ["douyin","qidian","xueqiu"];
 const SOURCES = [
   { key: "douyin", collect: collectDouyin },
-  { key: "zhihu", collect: collectZhihu },
   { key: "xueqiu", collect: collectXueqiu },
   { key: "qidian", collect: collectQidian },
-  { key: "linuxdo", collect: collectLinuxdo },
-];
+].filter((source) => ENABLED_SOURCE_KEYS.includes(source.key));
 
 async function collectAll() {
   const browser = await chromium.launch({
@@ -266,7 +250,7 @@ async function collectAll() {
   const results = [];
   try {
     // One context for all sources: the cookie jar and fingerprint are shared,
-    // which is both cheaper and less suspicious than five cold sessions.
+    // which avoids repeating browser setup for each source.
     const context = await browser.newContext({
       userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
       locale: "zh-CN",
@@ -275,9 +259,13 @@ async function collectAll() {
     });
     for (const source of SOURCES) {
       const page = await context.newPage();
+      const sourceStartedAt = Date.now();
       try {
         const trends = await source.collect(page);
-        if (!trends.length) throw new Error("COLLECTOR_EMPTY");
+        if (!trends.length) {
+          const state = await pageState(page);
+          throw new Error(state === "PUBLIC_PAGE" ? "COLLECTOR_EMPTY" : state);
+        }
         results.push({ sourceKey: source.key, outcome: "success", errorCode: null, trends });
         console.log(source.key + ": " + trends.length + " trends");
       } catch (error) {
@@ -285,6 +273,7 @@ async function collectAll() {
         results.push({ sourceKey: source.key, outcome: "failed", errorCode, trends: [] });
         console.log(source.key + ": " + errorCode);
       } finally {
+        console.log(JSON.stringify({ source: source.key, step: "complete", url: safeUrl(page.url()), elapsedMs: Date.now() - sourceStartedAt, count: results[results.length - 1]?.trends.length ?? 0, errorCode: results[results.length - 1]?.errorCode ?? null }));
         await page.close().catch(() => {});
       }
     }
@@ -297,7 +286,10 @@ async function collectAll() {
 const sources = await collectAll();
 const completedAt = new Date().toISOString();
 const durationSeconds = Math.max(0, Math.round((Date.parse(completedAt) - Date.parse(startedAt)) / 1000));
-await send({ sources, completedAt, durationSeconds });
+const ingest = await send({ sources, completedAt, durationSeconds });
+console.log(JSON.stringify({ step: "ingest", collected: ingest.collected, persistError: ingest.persistError ?? null }));
+if (ingest.persistError) throw new Error("INGEST_PERSIST_FAILED");
+if (sources.some((source) => source.outcome === "success") && !(ingest.collected > 0)) throw new Error("INGEST_EMPTY");
 
 const failed = sources.filter((item) => item.outcome === "failed");
 const collected = sources.reduce((sum, item) => sum + item.trends.length, 0);
