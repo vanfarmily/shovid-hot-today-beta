@@ -5,6 +5,8 @@ const RUNNER_ID = process.env.SHOVID_RUNNER_ID ?? "";
 const TOKEN = process.env.SHOVID_INGEST_TOKEN ?? "";
 const RUN_ID = process.env.GITHUB_RUN_ID ?? "0";
 const EVENT = process.env.GITHUB_EVENT_NAME ?? "schedule";
+const DISPATCH_ID = process.env.SHOVID_DISPATCH_ID ?? "";
+const DISPATCH_ATTEMPT = Number(process.env.SHOVID_DISPATCH_ATTEMPT ?? "0");
 const startedAt = new Date().toISOString();
 const LIMIT = 30;
 
@@ -67,7 +69,9 @@ async function send(payload) {
       authorization: "Bearer " + TOKEN,
       "x-shovid-runner-id": RUNNER_ID,
     },
-    body: JSON.stringify({ ...payload, githubRunId: RUN_ID, event: EVENT, startedAt }),
+    body: JSON.stringify({ ...payload, githubRunId: RUN_ID, event: EVENT, startedAt,
+      ...(DISPATCH_ID ? { dispatchId: DISPATCH_ID, dispatchAttempt: DISPATCH_ATTEMPT } : {}) }),
+    signal: AbortSignal.timeout(60000),
   });
   if (!response.ok) throw new Error("INGEST_" + response.status);
   return response.json();
@@ -288,6 +292,14 @@ async function collectAll() {
   return results;
 }
 
+if (DISPATCH_ID) {
+  if (EVENT !== "workflow_dispatch") throw new Error("SCHEDULER_EVENT_INVALID");
+  const claim = await send({ action: "claim" });
+  if (!claim.accepted) {
+    console.log(JSON.stringify({ step: "schedule-skip", reason: "ALREADY_CLAIMED_OR_EXPIRED" }));
+    process.exit(0);
+  }
+}
 const sources = await collectAll();
 const completedAt = new Date().toISOString();
 const durationSeconds = Math.max(0, Math.round((Date.parse(completedAt) - Date.parse(startedAt)) / 1000));
