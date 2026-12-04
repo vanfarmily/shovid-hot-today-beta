@@ -1,9 +1,16 @@
 name: Shovid browser sources collector
 
 on:
-  schedule:
-    - cron: "13 * * * *"
   workflow_dispatch:
+    inputs:
+      dispatch_id:
+        description: Shovid schedule receipt (empty for manual runs)
+        required: false
+        type: string
+      dispatch_attempt:
+        description: Shovid dispatch attempt
+        required: false
+        type: string
 
 concurrency:
   group: shovid-hot-today-browser-sources
@@ -41,3 +48,5 @@ jobs:
           SHOVID_INGEST_TOKEN: ${{ secrets.SHOVID_INGEST_TOKEN }}
           GITHUB_RUN_ID: ${{ github.run_id }}
           GITHUB_EVENT_NAME: ${{ github.event_name }}
+          SHOVID_DISPATCH_ID: ${{ inputs.dispatch_id }}
+          SHOVID_DISPATCH_ATTEMPT: ${{ inputs.dispatch_attempt }}
