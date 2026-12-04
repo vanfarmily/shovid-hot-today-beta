@@ -30,12 +30,25 @@ function safeUrl(value) {
 }
 
 async function pageState(page) {
-  if (/\/(signin|login)(?:\/|$)/i.test(new URL(page.url()).pathname)) return "LOGIN_REQUIRED";
-  return page.evaluate(() => {
-    const title = document.title.toLowerCase();
-    if (document.querySelector("#challenge-running, #challenge-form, .cf-challenge") || title.includes("just a moment") || title.includes("attention required")) return "CHALLENGE_REQUIRED";
-    return "PUBLIC_PAGE";
-  }).catch(() => "PAGE_UNAVAILABLE");
+  // A committed document can navigate again before evaluate finishes. Retry
+  // this read only; do not reload the site or retry a login/challenge verdict.
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    if (/\/(signin|login)(?:\/|$)/i.test(new URL(page.url()).pathname)) return "LOGIN_REQUIRED";
+    try {
+      return await page.evaluate(() => {
+        const title = document.title.toLowerCase();
+        if (document.querySelector("#challenge-running, #challenge-form, .cf-challenge") || title.includes("just a moment") || title.includes("attention required")) return "CHALLENGE_REQUIRED";
+        return "PUBLIC_PAGE";
+      });
+    } catch (error) {
+      const changed = /execution context was destroyed|cannot find context with specified id/i.test(error instanceof Error ? error.message : "");
+      console.log(JSON.stringify({ step: "page-state-error", url: safeUrl(page.url()), attempt,
+        errorCode: changed ? "PAGE_CONTEXT_CHANGED" : "PAGE_EVALUATE_FAILED" }));
+      if (!changed || attempt === 3) return "PAGE_UNAVAILABLE";
+      await page.waitForTimeout(500);
+    }
+  }
+  return "PAGE_UNAVAILABLE";
 }
 
 async function visit(page, url, selector, waitUntil = "domcontentloaded") {
@@ -311,6 +324,6 @@ if (sources.some((source) => source.outcome === "success") && !(ingest.collected
 const failed = sources.filter((item) => item.outcome === "failed");
 const collected = sources.reduce((sum, item) => sum + item.trends.length, 0);
 console.log("Collected " + collected + " trends from " + (sources.length - failed.length) + "/" + sources.length + " sources");
-// Only a total blackout fails the run: a single blocked site is normal and must
-// not turn every scheduled run red.
-if (failed.length === sources.length) throw new Error(failed[0].errorCode ?? "COLLECTOR_FAILED");
+// Successful sources have already been persisted. A partial failure must still
+// be visible in GitHub, matching source health and the scheduler ledger.
+if (failed.length) throw new Error(failed.length === sources.length ? failed[0].errorCode ?? "COLLECTOR_FAILED" : "COLLECTOR_PARTIAL_FAILURE");
