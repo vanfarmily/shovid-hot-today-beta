@@ -98,17 +98,53 @@ async function collectDouyin(page) {
   await page.waitForTimeout(2500);
   const state = await pageState(page);
   if (state !== "PUBLIC_PAGE") throw new Error(state);
-  const response = await page.evaluate(async () => {
+  let response;
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    const currentState = await pageState(page);
+    if (currentState !== "PUBLIC_PAGE") throw new Error(currentState);
+    const requestStartedAt = Date.now();
+    let result;
     try {
-      const result = await fetch(
-        "https://www.douyin.com/aweme/v1/web/hot/search/list/?device_platform=webapp&aid=6383&channel=channel_pc_web&detail_list=1&source=6&is_lite=0&web_search_code=",
-        { credentials: "include", signal: AbortSignal.timeout(15000) },
-      );
-      return result.ok ? result.json() : null;
-    } catch {
-      return null;
+      result = await page.evaluate(async () => {
+        let http;
+        try {
+          http = await fetch(
+            "https://www.douyin.com/aweme/v1/web/hot/search/list/?device_platform=webapp&aid=6383&channel=channel_pc_web&detail_list=1&source=6&is_lite=0&web_search_code=",
+            { credentials: "include", signal: AbortSignal.timeout(15000) },
+          );
+        } catch (error) {
+          return { status: null, contentType: null, payload: null,
+            errorCode: ["AbortError", "TimeoutError"].includes(error?.name) ? "COLLECTOR_API_TIMEOUT" : "COLLECTOR_API_NETWORK" };
+        }
+        const contentType = (http.headers.get("content-type") ?? "").split(";", 1)[0];
+        if (!http.ok) return { status: http.status, contentType, payload: null, errorCode: "COLLECTOR_HTTP_" + http.status };
+        try {
+          // Await body parsing here so invalid JSON and a body-read timeout
+          // retain their cause instead of being reported as an empty ranking.
+          const payload = await http.json();
+          const rejected = Number.isInteger(payload?.status_code) && payload.status_code !== 0;
+          const errorCode = rejected ? "COLLECTOR_API_REJECTED"
+            : Array.isArray(payload?.data?.word_list) ? null : "COLLECTOR_API_INVALID_PAYLOAD";
+          return { status: http.status, contentType, payload, errorCode };
+        } catch (error) {
+          return { status: http.status, contentType, payload: null,
+            errorCode: ["AbortError", "TimeoutError"].includes(error?.name) ? "COLLECTOR_API_TIMEOUT" : "COLLECTOR_API_INVALID_JSON" };
+        }
+      });
+    } catch (error) {
+      const changed = /execution context was destroyed|cannot find context with specified id/i.test(error instanceof Error ? error.message : "");
+      result = { status: null, contentType: null, payload: null,
+        errorCode: changed ? "PAGE_CONTEXT_CHANGED" : "COLLECTOR_API_EVALUATE_FAILED" };
     }
-  });
+    console.log(JSON.stringify({ step: "douyin-api", attempt, status: result.status, contentType: result.contentType,
+      elapsedMs: Date.now() - requestStartedAt, errorCode: result.errorCode,
+      items: Array.isArray(result.payload?.data?.word_list) ? result.payload.data.word_list.length : 0,
+      applicationStatus: Number.isInteger(result.payload?.status_code) ? result.payload.status_code : null }));
+    if (!result.errorCode) { response = result.payload; break; }
+    const transient = ["COLLECTOR_API_TIMEOUT", "COLLECTOR_API_NETWORK", "PAGE_CONTEXT_CHANGED"].includes(result.errorCode);
+    if (!transient || attempt === 2) throw new Error(result.errorCode);
+    await page.waitForTimeout(1000);
+  }
   const words = Array.isArray(response?.data?.word_list) ? response.data.word_list : [];
   const trends = words.slice(0, LIMIT).flatMap((item, index) => {
     const title = clean(item?.word);
