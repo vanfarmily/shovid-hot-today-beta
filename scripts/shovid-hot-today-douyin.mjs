@@ -6,8 +6,6 @@ const TOKEN = process.env.SHOVID_INGEST_TOKEN ?? "";
 const RUN_ID = process.env.GITHUB_RUN_ID ?? "0";
 const EVENT = process.env.GITHUB_EVENT_NAME ?? "schedule";
 const DISPATCH_ID = process.env.SHOVID_DISPATCH_ID ?? "";
-const DISPATCH_ATTEMPT = Number(process.env.SHOVID_DISPATCH_ATTEMPT ?? "0");
-const startedAt = new Date().toISOString();
 const LIMIT = 30;
 
 function compactError(error) {
@@ -24,7 +22,7 @@ function clean(value) {
 function safeUrl(value) {
   try {
     const url = new URL(value);
-    const paths = ["/", "/hot", "/signin", "/login", "/discover", "/rank/readindex/", "/statuses/hot/listV2.json", "/v4/statuses/public_timeline_by_category.json", "/aweme/v1/web/hot/search/list/"];
+    const paths = ["/", "/hot", "/signin", "/login", "/discover", "/statuses/hot/listV2.json", "/v4/statuses/public_timeline_by_category.json", "/aweme/v1/web/hot/search/list/"];
     return url.origin + (paths.includes(url.pathname) ? url.pathname : "/[redacted]");
   } catch { return "INVALID_URL"; }
 }
@@ -52,18 +50,7 @@ async function pageState(page) {
 }
 
 async function visit(page, url, selector, waitUntil = "domcontentloaded") {
-  let response;
-  for (let attempt = 1; attempt <= 2; attempt++) {
-    try {
-      response = await page.goto(url, { waitUntil, timeout: 30000 });
-      break;
-    } catch (error) {
-      // Retry only a transient navigation timeout, never an HTTP denial or challenge.
-      if (attempt === 2 || compactError(error) !== "COLLECTOR_TIMEOUT") throw error;
-      console.log(JSON.stringify({ step: "navigation-retry", url: safeUrl(page.url()), errorCode: "COLLECTOR_TIMEOUT", attempt }));
-      await page.waitForTimeout(1500);
-    }
-  }
+  const response = await page.goto(url, { waitUntil, timeout: 20000 });
   console.log(JSON.stringify({ step: "navigation", url: safeUrl(page.url()), status: response?.status() ?? null }));
   if (selector) await page.locator(selector).first().waitFor({ state: "attached", timeout: 10000 }).catch(() => {});
   const state = await pageState(page);
@@ -72,22 +59,30 @@ async function visit(page, url, selector, waitUntil = "domcontentloaded") {
 }
 
 async function send(payload) {
-  if (!INGEST_URL || !RUNNER_ID || !TOKEN || !/^\d+$/.test(RUN_ID)) {
+  if (!INGEST_URL || !RUNNER_ID || !TOKEN || !DISPATCH_ID || !/^\d+$/.test(RUN_ID)) {
     throw new Error("RUNNER_ENV_MISSING");
   }
-  const response = await fetch(INGEST_URL, {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const response = await fetch(INGEST_URL, {
     method: "POST",
     headers: {
       "content-type": "application/json",
       authorization: "Bearer " + TOKEN,
       "x-shovid-runner-id": RUNNER_ID,
     },
-    body: JSON.stringify({ ...payload, githubRunId: RUN_ID, event: EVENT, startedAt,
-      ...(DISPATCH_ID ? { dispatchId: DISPATCH_ID, dispatchAttempt: DISPATCH_ATTEMPT } : {}) }),
-    signal: AbortSignal.timeout(60000),
+    body: JSON.stringify({ ...payload, version: 2, githubRunId: RUN_ID, event: EVENT, dispatchId: DISPATCH_ID }),
+    signal: AbortSignal.timeout(10000),
   });
-  if (!response.ok) throw new Error("INGEST_" + response.status);
-  return response.json();
+      if (!response.ok) {
+        if (response.status < 500) throw new Error("INGEST_REJECTED");
+        throw new Error("INGEST_TEMPORARY");
+      }
+      return await response.json();
+    } catch (error) {
+      if (attempt || error.message === "INGEST_REJECTED") throw error;
+    }
+  }
 }
 
 async function collectDouyin(page) {
@@ -99,7 +94,8 @@ async function collectDouyin(page) {
   const state = await pageState(page);
   if (state !== "PUBLIC_PAGE") throw new Error(state);
   let response;
-  for (let attempt = 1; attempt <= 2; attempt++) {
+  {
+    const attempt = 1;
     const currentState = await pageState(page);
     if (currentState !== "PUBLIC_PAGE") throw new Error(currentState);
     const requestStartedAt = Date.now();
@@ -140,10 +136,8 @@ async function collectDouyin(page) {
       elapsedMs: Date.now() - requestStartedAt, errorCode: result.errorCode,
       items: Array.isArray(result.payload?.data?.word_list) ? result.payload.data.word_list.length : 0,
       applicationStatus: Number.isInteger(result.payload?.status_code) ? result.payload.status_code : null }));
-    if (!result.errorCode) { response = result.payload; break; }
-    const transient = ["COLLECTOR_API_TIMEOUT", "COLLECTOR_API_NETWORK", "PAGE_CONTEXT_CHANGED"].includes(result.errorCode);
-    if (!transient || attempt === 2) throw new Error(result.errorCode);
-    await page.waitForTimeout(1000);
+    if (result.errorCode) throw new Error(result.errorCode);
+    response = result.payload;
   }
   const words = Array.isArray(response?.data?.word_list) ? response.data.word_list : [];
   const trends = words.slice(0, LIMIT).flatMap((item, index) => {
@@ -265,101 +259,77 @@ async function collectXueqiu(page) {
   });
 }
 
-async function collectQidian(page) {
-  await visit(page, "https://www.qidian.com/rank/readindex/", "#book-img-text ul > li, .book-img-text ul > li");
-  const items = await page.evaluate(() =>
-    Array.from(document.querySelectorAll("#book-img-text ul > li, .book-img-text ul > li")).map((node, index) => {
-      const anchor = node.querySelector("h2 > a, h4 > a");
-      return {
-        title: anchor?.textContent ?? "",
-        href: anchor?.getAttribute("href") ?? "",
-        score: node.querySelector(".total, .author + p")?.textContent ?? "",
-        rank: index + 1,
-      };
-    }),
-  );
-  return items.slice(0, LIMIT).flatMap((item) => {
-    const title = clean(item.title);
-    const href = clean(item.href);
-    if (!title || !href) return [];
-    return [{
-      externalId: href,
-      title,
-      url: new URL(href, "https://www.qidian.com/").toString(),
-      rank: item.rank,
-      hotScore: null,
-      language: "zh",
-    }];
-  });
-}
-
-const ENABLED_SOURCE_KEYS = ["douyin","qidian","xueqiu"];
+const ENABLED_SOURCE_KEYS = ["douyin","xueqiu"];
 const SOURCES = [
   { key: "douyin", collect: collectDouyin },
   { key: "xueqiu", collect: collectXueqiu },
-  { key: "qidian", collect: collectQidian },
 ].filter((source) => ENABLED_SOURCE_KEYS.includes(source.key));
 
-async function collectAll() {
-  const browser = await chromium.launch({
-    headless: true,
-    args: ["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu", "--disable-blink-features=AutomationControlled"],
-  });
-  const results = [];
-  try {
-    // One context for all sources: the cookie jar and fingerprint are shared,
-    // which avoids repeating browser setup for each source.
-    const context = await browser.newContext({
-      userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-      locale: "zh-CN",
-      timezoneId: "Asia/Shanghai",
-      viewport: { width: 1280, height: 720 },
-    });
-    for (const source of SOURCES) {
-      const page = await context.newPage();
-      const sourceStartedAt = Date.now();
-      try {
+function transient(code) {
+  return ["COLLECTOR_TIMEOUT", "COLLECTOR_API_TIMEOUT", "COLLECTOR_API_NETWORK", "PAGE_CONTEXT_CHANGED",
+    "COLLECTOR_HTTP_500", "COLLECTOR_HTTP_502", "COLLECTOR_HTTP_503", "COLLECTOR_HTTP_504"].includes(code);
+}
+
+async function collectSource(browser, source) {
+  const deadline = Date.now() + 60000;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    let context;
+    let timer;
+    let abandoned = false;
+    try {
+      const bounded = new Promise((_, reject) => {
+        timer = setTimeout(() => { abandoned = true; reject(new Error("COLLECTOR_TIMEOUT")); }, Math.min(28000, deadline - Date.now()));
+      });
+      const work = (async () => {
+        context = await browser.newContext({
+          userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+          locale: "zh-CN", timezoneId: "Asia/Shanghai", viewport: { width: 1280, height: 720 },
+        });
+        if (abandoned) { await context.close(); throw new Error("COLLECTOR_TIMEOUT"); }
+        const page = await context.newPage();
         const trends = await source.collect(page);
         if (!trends.length) {
           const state = await pageState(page);
           throw new Error(state === "PUBLIC_PAGE" ? "COLLECTOR_EMPTY" : state);
         }
-        results.push({ sourceKey: source.key, outcome: "success", errorCode: null, trends });
-        console.log(source.key + ": " + trends.length + " trends");
-      } catch (error) {
-        const errorCode = compactError(error);
-        results.push({ sourceKey: source.key, outcome: "failed", errorCode, trends: [] });
-        console.log(source.key + ": " + errorCode);
-      } finally {
-        console.log(JSON.stringify({ source: source.key, step: "complete", url: safeUrl(page.url()), elapsedMs: Date.now() - sourceStartedAt, count: results[results.length - 1]?.trends.length ?? 0, errorCode: results[results.length - 1]?.errorCode ?? null }));
-        await page.close().catch(() => {});
+        return { sourceKey: source.key, outcome: "success", errorCode: null, trends: trends.slice(0, LIMIT) };
+      })();
+      return await Promise.race([work, bounded]);
+    } catch (error) {
+      const errorCode = compactError(error);
+      if (attempt || !transient(errorCode) || Date.now() + 1000 >= deadline) {
+        return { sourceKey: source.key, outcome: "failed", errorCode, trends: [] };
+      }
+    } finally {
+      clearTimeout(timer);
+      // Closing the isolated context cancels timed-out page work before retry.
+      if (context) {
+        let closeTimer;
+        await Promise.race([context.close().catch(() => {}), new Promise(resolve => { closeTimer = setTimeout(resolve, 1500); })]);
+        clearTimeout(closeTimer);
       }
     }
-  } finally {
-    await browser.close();
-  }
-  return results;
-}
-
-if (DISPATCH_ID) {
-  if (EVENT !== "workflow_dispatch") throw new Error("SCHEDULER_EVENT_INVALID");
-  const claim = await send({ action: "claim" });
-  if (!claim.accepted) {
-    console.log(JSON.stringify({ step: "schedule-skip", reason: "ALREADY_CLAIMED_OR_EXPIRED" }));
-    process.exit(0);
   }
 }
-const sources = await collectAll();
-const completedAt = new Date().toISOString();
-const durationSeconds = Math.max(0, Math.round((Date.parse(completedAt) - Date.parse(startedAt)) / 1000));
-const ingest = await send({ sources, completedAt, durationSeconds });
-console.log(JSON.stringify({ step: "ingest", collected: ingest.collected, persistError: ingest.persistError ?? null }));
-if (ingest.persistError) throw new Error("INGEST_PERSIST_FAILED");
-if (sources.some((source) => source.outcome === "success") && !(ingest.collected > 0)) throw new Error("INGEST_EMPTY");
 
-const failed = sources.filter((item) => item.outcome === "failed");
-const collected = sources.reduce((sum, item) => sum + item.trends.length, 0);
-console.log("Collected " + collected + " trends from " + (sources.length - failed.length) + "/" + sources.length + " sources");
-// Successful sources have already been persisted. A partial failure must still
-// be visible in GitHub, matching source health and the scheduler ledger.
-if (failed.length) throw new Error(failed.length === sources.length ? failed[0].errorCode ?? "COLLECTOR_FAILED" : "COLLECTOR_PARTIAL_FAILURE");
+if (EVENT !== "workflow_dispatch" || !DISPATCH_ID) throw new Error("SCHEDULER_ASSIGNMENT_REQUIRED");
+const claim = await send({ action: "claim" });
+if (!claim.accepted) {
+  console.log(JSON.stringify({ step: "schedule-skip", reason: "ALREADY_CLAIMED_OR_EXPIRED" }));
+  process.exit(0);
+}
+const assigned = SOURCES.filter((source) => claim.sources.includes(source.key));
+if (assigned.length !== claim.sources.length) throw new Error("SOURCE_ASSIGNMENT_INVALID");
+const browser = await chromium.launch({ headless: true, timeout: 15000,
+  args: ["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu", "--disable-blink-features=AutomationControlled"] });
+let failed = false;
+try {
+  for (const source of assigned) {
+    const result = await collectSource(browser, source);
+    const receipt = await send({ action: "result", source: result });
+    console.log(JSON.stringify({ source: source.key, step: "receipt", collected: receipt.collected ?? 0,
+      accepted: receipt.accepted === true, errorCode: receipt.error ?? null }));
+    if (!receipt.accepted || receipt.error || result.outcome === "failed") failed = true;
+  }
+} finally { await browser.close(); }
+if (failed) throw new Error("COLLECTOR_PARTIAL_FAILURE");
