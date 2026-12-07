@@ -4,8 +4,8 @@ on:
   workflow_dispatch:
     inputs:
       dispatch_id:
-        description: Shovid schedule receipt (empty for manual runs)
-        required: false
+        description: Shovid assignment from the admin panel or system scheduler
+        required: true
         type: string
       dispatch_attempt:
         description: Shovid dispatch attempt
@@ -22,9 +22,8 @@ permissions:
 jobs:
   collect:
     runs-on: ubuntu-24.04
-    # Supported sites in one Chromium session, including one navigation retry,
-    # with headroom for a site that stalls before its own timeout fires.
-    timeout-minutes: 15
+    # Each assigned source has a bounded 60-second budget and at most two tries.
+    timeout-minutes: 4
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
