@@ -22,7 +22,7 @@ function clean(value) {
 function safeUrl(value) {
   try {
     const url = new URL(value);
-    const paths = ["/", "/hot", "/signin", "/login", "/discover", "/statuses/hot/listV2.json", "/v4/statuses/public_timeline_by_category.json", "/aweme/v1/web/hot/search/list/"];
+    const paths = ["/", "/hot", "/signin", "/login", "/discover", "/aweme/v1/web/hot/search/list/"];
     return url.origin + (paths.includes(url.pathname) ? url.pathname : "/[redacted]");
   } catch { return "INVALID_URL"; }
 }
@@ -65,22 +65,24 @@ async function send(payload) {
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
       const response = await fetch(INGEST_URL, {
-    method: "POST",
-    headers: {
-      "content-type": "application/json",
-      authorization: "Bearer " + TOKEN,
-      "x-shovid-runner-id": RUNNER_ID,
-    },
-    body: JSON.stringify({ ...payload, version: 2, githubRunId: RUN_ID, event: EVENT, dispatchId: DISPATCH_ID }),
-    signal: AbortSignal.timeout(10000),
-  });
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: "Bearer " + TOKEN,
+          "x-shovid-runner-id": RUNNER_ID,
+        },
+        body: JSON.stringify({ ...payload, version: 2, githubRunId: RUN_ID, event: EVENT, dispatchId: DISPATCH_ID }),
+        signal: AbortSignal.timeout(10000),
+      });
       if (!response.ok) {
         if (response.status < 500) throw new Error("INGEST_REJECTED");
         throw new Error("INGEST_TEMPORARY");
       }
       return await response.json();
     } catch (error) {
-      if (attempt || error.message === "INGEST_REJECTED") throw error;
+      if (error.message === "INGEST_REJECTED") throw error;
+      // Fetch and JSON parser errors can contain secrets or response text.
+      if (attempt) throw new Error("INGEST_TEMPORARY");
     }
   }
 }
@@ -189,80 +191,9 @@ async function collectDouyin(page) {
   }));
 }
 
-async function collectXueqiu(page) {
-  // The JSON endpoints only answer once the site has handed out its session
-  // cookies, so land on the homepage first and query from inside the page.
-  await visit(page, "https://xueqiu.com/");
-  await page.waitForTimeout(1500);
-  const payload = await page.evaluate(async () => {
-    const endpoints = [
-      "/statuses/hot/listV2.json?size=30&page=1",
-      "/v4/statuses/public_timeline_by_category.json?since_id=-1&max_id=-1&count=50&category=-1",
-    ];
-    const attempts = [];
-    for (const endpoint of endpoints) {
-      try {
-        const result = await fetch(endpoint, { credentials: "include", signal: AbortSignal.timeout(15000) });
-        attempts.push({ path: endpoint.split("?")[0], status: result.status, contentType: (result.headers.get("content-type") ?? "").split(";")[0] });
-        if (!result.ok) continue;
-        const json = await result.json();
-        const list = json?.items ?? json?.list ?? json?.statuses;
-        if (Array.isArray(list) && list.length) {
-          // listV2 wraps posts in original_status. Empty titles are common:
-          // use plain description text without leaking HTML into the catalog.
-          const plain = (value) => {
-            const fragment = document.createElement("template");
-            fragment.innerHTML = String(value ?? "");
-            fragment.content.querySelectorAll("script, style").forEach((node) => node.remove());
-            return (fragment.content.textContent ?? "").replace(/\s+/g, " ").trim();
-          };
-          const items = list.map((entry) => {
-            const item = entry?.original_status ?? entry;
-            return {
-              id: item?.id ?? item?.topic?.id,
-              userId: item?.user_id ?? item?.user?.id,
-              title: (plain(item?.topic?.title) || plain(item?.title) || plain(item?.description) || plain(item?.text)).slice(0, 500),
-              href: item?.target || item?.topic?.url || "",
-              score: item?.topic?.discussionNum ?? item?.reply_count ?? item?.like_count,
-            };
-          });
-          return { items, attempts };
-        }
-      } catch {
-        attempts.push({ path: endpoint.split("?")[0], error: "FETCH_OR_JSON_FAILED" });
-      }
-    }
-    return { items: [], attempts };
-  });
-  console.log(JSON.stringify({ step: "xueqiu-api", attempts: payload.attempts, items: payload.items.length }));
-  return payload.items.slice(0, LIMIT).flatMap((item, index) => {
-    const title = clean(item.title);
-    const id = clean(item.id);
-    const href = clean(item.href) || (item.userId && id ? "/" + item.userId + "/" + id : "");
-    if (!title || !id || !href) return [];
-    let url;
-    try {
-      url = new URL(href, "https://xueqiu.com/");
-      if (url.protocol !== "https:" || !["xueqiu.com", "www.xueqiu.com"].includes(url.hostname) || url.pathname === "/") return [];
-      url.username = "";
-      url.password = "";
-    } catch { return []; }
-    const score = Number(item.score);
-    return [{
-      externalId: id,
-      title,
-      url: url.toString(),
-      rank: index + 1,
-      hotScore: Number.isFinite(score) ? score : null,
-      language: "zh",
-    }];
-  });
-}
-
-const ENABLED_SOURCE_KEYS = ["douyin","xueqiu"];
+const ENABLED_SOURCE_KEYS = ["douyin"];
 const SOURCES = [
   { key: "douyin", collect: collectDouyin },
-  { key: "xueqiu", collect: collectXueqiu },
 ].filter((source) => ENABLED_SOURCE_KEYS.includes(source.key));
 
 function transient(code) {
@@ -314,22 +245,42 @@ async function collectSource(browser, source) {
 
 if (EVENT !== "workflow_dispatch" || !DISPATCH_ID) throw new Error("SCHEDULER_ASSIGNMENT_REQUIRED");
 const claim = await send({ action: "claim" });
-if (!claim.accepted) {
-  console.log(JSON.stringify({ step: "schedule-skip", reason: "ALREADY_CLAIMED_OR_EXPIRED" }));
+if (claim?.accepted === false && claim.reason === "DUPLICATE" && claim.ok !== false && !claim.error) {
+  console.log(JSON.stringify({ step: "schedule-skip", reason: "DUPLICATE" }));
   process.exit(0);
+}
+if (claim?.accepted !== true || claim.ok === false || claim.error || !Array.isArray(claim.sources) || !claim.sources.length) {
+  throw new Error("SOURCE_ASSIGNMENT_INVALID");
 }
 const assigned = SOURCES.filter((source) => claim.sources.includes(source.key));
 if (assigned.length !== claim.sources.length) throw new Error("SOURCE_ASSIGNMENT_INVALID");
 const browser = await chromium.launch({ headless: true, timeout: 15000,
   args: ["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu", "--disable-blink-features=AutomationControlled"] });
-let failed = false;
+let invalidReceipt = false;
+let sourceFailed = false;
+let slotOutcome;
 try {
-  for (const source of assigned) {
+  for (const [index, source] of assigned.entries()) {
     const result = await collectSource(browser, source);
     const receipt = await send({ action: "result", source: result });
-    console.log(JSON.stringify({ source: source.key, step: "receipt", collected: receipt.collected ?? 0,
-      accepted: receipt.accepted === true, errorCode: receipt.error ?? null }));
-    if (!receipt.accepted || receipt.error || result.outcome === "failed") failed = true;
+    const last = index === assigned.length - 1;
+    const validOutcome = last ? ["success", "partial", "failed", "system_error"].includes(receipt?.slotOutcome)
+      : receipt?.slotOutcome === "pending";
+    const valid = receipt?.accepted === true && receipt.ok !== false && validOutcome &&
+      Number.isSafeInteger(receipt.collected) &&
+      (result.outcome === "success"
+        ? receipt.error == null && receipt.collected > 0 && receipt.collected <= result.trends.length
+        : receipt.collected === 0 && typeof receipt.error === "string" && receipt.error === result.errorCode);
+    if (!valid) invalidReceipt = true;
+    if (result.outcome === "failed") sourceFailed = true;
+    if (last) slotOutcome = receipt?.slotOutcome;
+    console.log(JSON.stringify({ source: source.key, step: "receipt", valid,
+      collected: valid ? receipt.collected : null, slotOutcome: valid ? receipt.slotOutcome : null,
+      errorCode: valid ? result.errorCode ?? null : "RUNNER_RECEIPT_INVALID" }));
   }
 } finally { await browser.close(); }
-if (failed) throw new Error("COLLECTOR_PARTIAL_FAILURE");
+// The server also sees successful receipts from a previous recovery attempt.
+// Only its final verdict can distinguish a partial slot from a complete outage.
+if (invalidReceipt || (slotOutcome === "success" && sourceFailed)) throw new Error("RUNNER_RECEIPT_INVALID");
+if (slotOutcome === "system_error") throw new Error("RUNNER_SYSTEM_ERROR");
+if (slotOutcome === "failed") throw new Error("COLLECTOR_FAILED");
